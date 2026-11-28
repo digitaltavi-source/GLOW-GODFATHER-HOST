@@ -1,0 +1,40 @@
+{
+  "schema_id": "GLOW_HOSTINGER_PUBLIC_NODE_DEPLOYMENT_PROFILE_V1",
+  "version": "0.1.0",
+  "host_repository": "digitaltavi-source/GLOW-GODFATHER-HOST",
+  "private_factory_repository": "digitaltavi-source/GLOW-GODFATHER-CAPABILITY",
+  "runtime": {
+    "node": ">=20.0.0",
+    "python": ">=3.11",
+    "external_npm_dependencies": 0,
+    "external_python_dependencies": 0,
+    "single_public_http_listener": true
+  },
+  "build_command": "npm run build",
+  "start_command": "npm start",
+  "endpoints": {
+    "health": "/healthz",
+    "mcp": "/mcp",
+    "protected_resource_metadata": "/.well-known/oauth-protected-resource",
+    "protected_resource_metadata_scoped": "/.well-known/oauth-protected-resource/mcp",
+    "authorization_server_metadata": "/.well-known/oauth-authorization-server",
+    "dynamic_client_registration": "/oauth/register",
+    "oauth_authorize": "/oauth/authorize",
+    "oauth_token": "/oauth/token"
+  },
+  "security_controls": {
+    "assembly_verifier": "scripts/assembly.mjs",
+    "lstat_symlink_ban": true,
+    "oauth_profile": "GLOW_NATIVE_GRANT",
+    "pkce_method": "S256",
+    "rfc8707_audience_enforcement": true,
+    "optional_totp_2fa_rfc6238": true,
+    "remote_brain_only_profile": true,
+    "forbidden_remote_tools": [
+      "glow_trash_artifact",
+      "glow_vet_candidate",
+      "glow_inspect_repo_provenance",
+      "glow_verify_handoff_against_diff"
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "glow-godfather-host",
+  "version": "1.0.0",
+  "description": "GLOW Godfather Capability — Public Hostinger/Cloud Streamable HTTP MCP & GLOW Native OAuth 2.0 + PKCE Gateway Adapter (Zero External Dependencies). Private capability core is not included.",
+  "private": false,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "verify:assembly": "node scripts/assembly.mjs --verify",
+    "build": "node scripts/assembly.mjs --verify",
+    "start": "node scripts/assembly.mjs --start",
+    "start:direct": "node src/server.mjs",
+    "test": "node --test tests/*.test.mjs"
+  }
+}

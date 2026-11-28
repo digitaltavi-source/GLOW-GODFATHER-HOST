@@ -1,0 +1,14 @@
+# Never commit private runtime, secrets, local state, or build outputs
+private-runtime/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+state/
+tmp/
+dist/
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
