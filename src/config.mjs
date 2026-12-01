@@ -106,6 +106,26 @@ export function loadHostConfig(env = process.env, { packageRoot = process.cwd() 
     throw new Error("CONFIG_REFRESH_TTL_INVALID");
   }
 
+  const maxDcrClients = Number.parseInt(String(env.GLOW_OAUTH_MAX_DCR_CLIENTS || "256"), 10);
+  if (!Number.isInteger(maxDcrClients) || maxDcrClients < 1 || maxDcrClients > 10000) {
+    throw new Error("CONFIG_MAX_DCR_CLIENTS_INVALID");
+  }
+
+  const dcrRateLimitPerMin = Number.parseInt(String(env.GLOW_OAUTH_DCR_RATE_LIMIT_PER_MIN || "20"), 10);
+  if (!Number.isInteger(dcrRateLimitPerMin) || dcrRateLimitPerMin < 1 || dcrRateLimitPerMin > 1000) {
+    throw new Error("CONFIG_DCR_RATE_LIMIT_INVALID");
+  }
+
+  const authMaxFailuresPerMin = Number.parseInt(String(env.GLOW_OAUTH_AUTH_MAX_FAILURES_PER_MIN || "5"), 10);
+  if (!Number.isInteger(authMaxFailuresPerMin) || authMaxFailuresPerMin < 1 || authMaxFailuresPerMin > 100) {
+    throw new Error("CONFIG_AUTH_MAX_FAILURES_INVALID");
+  }
+
+  const sseHeartbeatMs = Number.parseInt(String(env.GLOW_SSE_HEARTBEAT_MS || "15000"), 10);
+  if (!Number.isInteger(sseHeartbeatMs) || sseHeartbeatMs < 20 || sseHeartbeatMs > 120000) {
+    throw new Error("CONFIG_SSE_HEARTBEAT_MS_INVALID");
+  }
+
   const rawAllowedHosts = (env.GLOW_ALLOWED_HOSTS || "").trim();
   const allowedHosts = rawAllowedHosts
     ? rawAllowedHosts.split(",").map((h) => h.trim().toLowerCase()).filter(Boolean)
@@ -144,6 +164,10 @@ export function loadHostConfig(env = process.env, { packageRoot = process.cwd() 
     staticBearerToken,
     oauthStateFile,
     refreshTokenTtlSec,
+    maxDcrClients,
+    dcrRateLimitPerMin,
+    authMaxFailuresPerMin,
+    sseHeartbeatMs,
     allowedHosts: [...new Set(allowedHosts)],
     maxBodyBytes,
     privateRuntimeDir,

@@ -108,3 +108,40 @@ test("FAILURE: mismatched approved source SHA or manifest SHA blocks boot", () =
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("F-07 PRODUCTION PINNING: PRODUCTION profile rejects unpinned or all-zero source/manifest SHAs", () => {
+  const { dir, manifestSha, commit } = makeTempBundle();
+  try {
+    assert.throws(
+      () =>
+        verifyAssembly({
+          bundleDir: dir,
+          env: { GLOW_GATEWAY_PROFILE: "PRODUCTION" },
+        }),
+      /ASSEMBLY_PRODUCTION_MANIFEST_PIN_REQUIRED/
+    );
+    assert.throws(
+      () =>
+        verifyAssembly({
+          bundleDir: dir,
+          env: {
+            GLOW_GATEWAY_PROFILE: "PRODUCTION",
+            GLOW_GODFATHER_ASSEMBLY_MANIFEST_SHA256: manifestSha,
+            GLOW_GODFATHER_APPROVED_SOURCE_SHA: "0".repeat(40),
+          },
+        }),
+      /ASSEMBLY_PRODUCTION_SOURCE_SHA_PIN_REQUIRED/
+    );
+    const ok = verifyAssembly({
+      bundleDir: dir,
+      env: {
+        GLOW_GATEWAY_PROFILE: "PRODUCTION",
+        GLOW_GODFATHER_ASSEMBLY_MANIFEST_SHA256: manifestSha,
+        GLOW_GODFATHER_APPROVED_SOURCE_SHA: commit,
+      },
+    });
+    assert.equal(ok.status, "ASSEMBLY_BYTES_VERIFIED_NOT_RUNTIME_ATTESTED");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

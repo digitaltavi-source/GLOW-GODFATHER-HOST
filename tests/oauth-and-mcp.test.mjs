@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { loadHostConfig } from "../src/config.mjs";
 import { computeS256Challenge, generateTotpCode, signHs256Jwt } from "../src/oauth.mjs";
+import { createBrainBridge } from "../src/python-bridge.mjs";
 import { createHostServer } from "../src/server.mjs";
 
 const TEST_SECRET = "glow-native-test-secret-0123456789abcdef";
@@ -495,6 +496,208 @@ test("K01 + K06: Persistent OAuth DCR survives restart, rotating refresh_token r
     void at1;
   } finally {
     await inst2.closeAll();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("F-07 SECURITY & PROTOCOL CLOSURE: 400 malformed JSON, strict refresh client_id, DELETE session 404, TOTP replay, rate limits, live SSE heartbeat, child env isolation & stderr drain", async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), "glow-host-f07-"));
+  const slowBridge = {
+    isReady: () => true,
+    close: () => {},
+    async sendJsonRpc(msg) {
+      if (msg.method === "slow_ping") {
+        await new Promise((r) => setTimeout(r, 110));
+      }
+      return { jsonrpc: "2.0", id: msg.id, result: { ok: true, method: msg.method } };
+    },
+  };
+
+  const probe = createHostServer({
+    env: makeBaseEnv({ GLOW_PUBLIC_ORIGIN: "http://127.0.0.1:1" }),
+    packageRoot: tmpRoot,
+    bridgeOverride: slowBridge,
+  });
+  await new Promise((r) => probe.server.listen(0, "127.0.0.1", r));
+  const port = probe.server.address().port;
+  await probe.closeAll();
+
+  const origin = `http://127.0.0.1:${port}`;
+  const inst = createHostServer({
+    env: makeBaseEnv({
+      GLOW_PUBLIC_ORIGIN: origin,
+      PORT: String(port),
+      GLOW_OAUTH_MAX_DCR_CLIENTS: "2",
+      GLOW_OAUTH_AUTH_MAX_FAILURES_PER_MIN: "3",
+      GLOW_SSE_HEARTBEAT_MS: "35",
+    }),
+    packageRoot: tmpRoot,
+    bridgeOverride: slowBridge,
+  });
+  await new Promise((r) => inst.server.listen(port, "127.0.0.1", r));
+
+  try {
+    // 1. Malformed JSON on /oauth/authorize -> 400 (never 500 leaking V8 parser internals)
+    const badJson = await fetch(`${origin}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{bad-json",
+    });
+    assert.equal(badJson.status, 400);
+    const badDoc = await badJson.json();
+    assert.equal(badDoc.error, "invalid_request");
+
+    // 2. DCR cap (max 2 clients -> 3rd gets 429)
+    const regBody = JSON.stringify({ redirect_uris: ["https://chatgpt.com/cb"] });
+    const c1 = await (await fetch(`${origin}/oauth/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: regBody })).json();
+    const c2Resp = await fetch(`${origin}/oauth/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: regBody });
+    assert.equal(c2Resp.status, 201);
+    const c3Resp = await fetch(`${origin}/oauth/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: regBody });
+    assert.equal(c3Resp.status, 429);
+
+    // 3. Authorize once with valid TOTP -> 302; immediate TOTP replay -> 401 TOTP_CODE_REPLAYED
+    const verifier = "f07-pkce-verifier-0123456789abcdef0123456789abcd";
+    const challenge = computeS256Challenge(verifier);
+    const totp = generateTotpCode(TEST_TOTP);
+    const authPayload = {
+      client_id: c1.client_id,
+      redirect_uri: "https://chatgpt.com/cb",
+      response_type: "code",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      resource: `${origin}/mcp`,
+      passcode: TEST_PASSCODE,
+      totp_code: totp,
+    };
+    const a1 = await fetch(`${origin}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(authPayload),
+      redirect: "manual",
+    });
+    assert.equal(a1.status, 302);
+    const code = new URL(a1.headers.get("location")).searchParams.get("code");
+
+    const replayTotp = await fetch(`${origin}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(authPayload),
+      redirect: "manual",
+    });
+    assert.equal(replayTotp.status, 401);
+    assert.equal((await replayTotp.json()).error, "TOTP_CODE_REPLAYED");
+
+    // 4. Brute-force lockout after 3 failed auth attempts -> 429 TOO_MANY_AUTH_ATTEMPTS
+    await fetch(`${origin}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...authPayload, passcode: "wrong-passcode-123456" }),
+    });
+    await fetch(`${origin}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...authPayload, passcode: "wrong-passcode-123456" }),
+    });
+    const locked = await fetch(`${origin}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...authPayload, passcode: "wrong-passcode-123456" }),
+    });
+    assert.equal(locked.status, 429);
+
+    // 5. Exchange code -> refresh_token WITHOUT client_id MUST fail with 400
+    const tokDoc = await (
+      await fetch(`${origin}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          client_id: c1.client_id,
+          redirect_uri: "https://chatgpt.com/cb",
+          code_verifier: verifier,
+          resource: `${origin}/mcp`,
+        }),
+      })
+    ).json();
+    const refMissingCid = await fetch(`${origin}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokDoc.refresh_token,
+        resource: `${origin}/mcp`,
+      }),
+    });
+    assert.equal(refMissingCid.status, 400);
+
+    // 6. DELETE /mcp invalidates session -> reuse returns 404 SESSION_NOT_FOUND
+    const init = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokDoc.access_token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    const sid = init.headers.get("mcp-session-id");
+    assert.ok(sid);
+    const del = await fetch(`${origin}/mcp`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${tokDoc.access_token}`, "Mcp-Session-Id": sid },
+    });
+    assert.equal(del.status, 204);
+    const reuse = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokDoc.access_token}`, "Mcp-Session-Id": sid },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    });
+    assert.equal(reuse.status, 404);
+
+    // 7. Live streaming SSE emits >= 2 ': ping' heartbeats during a 110ms slow call (35ms heartbeat)
+    const sseResp = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        Authorization: `Bearer ${tokDoc.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "slow_ping" }),
+    });
+    assert.equal(sseResp.status, 200);
+    assert.equal(sseResp.headers.get("content-length"), null);
+    const sseText = await sseResp.text();
+    const pingCount = (sseText.match(/^: ping$/gm) || []).length;
+    assert.ok(pingCount >= 2, `Expected >=2 live SSE heartbeats, got ${pingCount}`);
+    assert.match(sseText, /^event: message/m);
+
+    // 8. Bridge child env secret isolation + >80 KiB stderr drain (zero deadlock)
+    const workerPath = join(tmpRoot, "echo_worker.mjs");
+    writeFileSync(
+      workerPath,
+      [
+        'import { createInterface } from "node:readline";',
+        'const rl = createInterface({ input: process.stdin });',
+        'rl.on("line", (ln) => {',
+        '  const msg = JSON.parse(ln);',
+        '  process.stderr.write("E".repeat(90000) + "\\n");',
+        '  const leaked = Object.keys(process.env).filter((k) => k.includes("SECRET") || k.includes("PASSCODE") || k.includes("TOKEN"));',
+        '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { leaked, profile: process.env.GLOW_MCP_REMOTE_PROFILE } }) + "\\n");',
+        '});',
+      ].join("\n"),
+      "utf8"
+    );
+    const prevSecret = process.env.GLOW_NATIVE_OAUTH_SECRET;
+    process.env.GLOW_NATIVE_OAUTH_SECRET = "should-never-reach-child-0123456789abcdef";
+    const bridge = createBrainBridge({ entryPath: workerPath, cwd: tmpRoot, requestTimeoutMs: 5000 });
+    try {
+      const resp = await bridge.sendJsonRpc({ jsonrpc: "2.0", id: 77, method: "check_env" });
+      assert.deepEqual(resp.result.leaked, []);
+      assert.equal(resp.result.profile, "brain_only");
+    } finally {
+      bridge.close();
+      if (prevSecret === undefined) delete process.env.GLOW_NATIVE_OAUTH_SECRET;
+      else process.env.GLOW_NATIVE_OAUTH_SECRET = prevSecret;
+    }
+  } finally {
+    await inst.closeAll();
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

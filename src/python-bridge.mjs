@@ -11,6 +11,21 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 
+const CHILD_ENV_ALLOWLIST = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "NODE_ENV"];
+
+function buildMinimalChildEnv(parentEnv = process.env) {
+  const clean = {
+    GLOW_MCP_REMOTE_PROFILE: "brain_only",
+    PYTHONUNBUFFERED: "1",
+  };
+  for (const key of CHILD_ENV_ALLOWLIST) {
+    if (typeof parentEnv[key] === "string" && parentEnv[key].length > 0) {
+      clean[key] = parentEnv[key];
+    }
+  }
+  return clean;
+}
+
 export function createBrainBridge({
   pythonBin = "python3",
   nodeBin = process.execPath,
@@ -23,6 +38,7 @@ export function createBrainBridge({
   const pending = new Map();
   let nextInternalId = 1;
   let closed = false;
+  let stderrTail = "";
 
   const isNodeEntry = Boolean(entryPath && /\.(?:m|c)?js$/i.test(entryPath));
 
@@ -50,14 +66,18 @@ export function createBrainBridge({
 
     child = spawn(cmd, args, {
       cwd,
-      env: {
-        ...process.env,
-        GLOW_MCP_REMOTE_PROFILE: "brain_only",
-        PYTHONUNBUFFERED: "1",
-      },
+      env: buildMinimalChildEnv(process.env),
       stdio: ["pipe", "pipe", "pipe"],
       shell: false,
     });
+
+    if (child.stderr) {
+      child.stderr.on("data", (chunk) => {
+        // Continuously drain stderr to prevent 64 KiB pipe deadlock; retain only bounded 4 KiB tail.
+        const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+        stderrTail = (stderrTail + text).slice(-4096);
+      });
+    }
 
     rl = createInterface({ input: child.stdout });
     rl.on("line", (line) => {

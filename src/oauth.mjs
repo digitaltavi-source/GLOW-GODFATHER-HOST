@@ -6,7 +6,18 @@
  * Zero external dependencies (node:crypto + node:fs only).
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  writeSync,
+} from "node:fs";
 import { dirname } from "node:path";
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -63,13 +74,20 @@ export function generateTotpCode(secretBase32, timestampMs = Date.now(), stepSec
 }
 
 export function verifyTotpCode(secretBase32, code, timestampMs = Date.now(), windowSteps = 1) {
+  const step = findMatchingTotpStep(secretBase32, code, timestampMs, windowSteps);
+  return step !== null;
+}
+
+export function findMatchingTotpStep(secretBase32, code, timestampMs = Date.now(), windowSteps = 1) {
   const clean = String(code || "").trim();
-  if (!/^\d{6}$/.test(clean)) return false;
+  if (!/^\d{6}$/.test(clean)) return null;
+  const baseStep = Math.floor(timestampMs / 1000 / 30);
   for (let delta = -windowSteps; delta <= windowSteps; delta += 1) {
-    const expected = generateTotpCode(secretBase32, timestampMs + delta * 30_000);
-    if (constantTimeEqual(clean, expected)) return true;
+    const candidateMs = (baseStep + delta) * 30_000;
+    const expected = generateTotpCode(secretBase32, candidateMs);
+    if (constantTimeEqual(clean, expected)) return baseStep + delta;
   }
-  return false;
+  return null;
 }
 
 export function signHs256Jwt(payload, secret) {
@@ -126,12 +144,21 @@ function atomicWritePrivateJson(filePath, obj) {
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
+  if (lstatSync(dir).isSymbolicLink()) {
+    throw new Error("OAUTH_STATE_DIR_SYMLINK_FORBIDDEN");
+  }
   if (existsSync(filePath) && lstatSync(filePath).isSymbolicLink()) {
     throw new Error("OAUTH_STATE_SYMLINK_FORBIDDEN");
   }
   const tmpPath = `${filePath}.partial.${process.pid}.${randomBytes(4).toString("hex")}`;
-  const raw = JSON.stringify(obj, null, 2) + "\n";
-  writeFileSync(tmpPath, raw, { encoding: "utf8", mode: 0o600 });
+  const rawBuf = Buffer.from(JSON.stringify(obj, null, 2) + "\n", "utf8");
+  const fd = openSync(tmpPath, "wx", 0o600);
+  try {
+    writeSync(fd, rawBuf, 0, rawBuf.length);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
   try {
     chmodSync(tmpPath, 0o600);
   } catch {
@@ -144,11 +171,30 @@ export function createGlowNativeAuth(config) {
   const issuer = `${config.publicOrigin}${config.basePath}`.replace(/\/+$/, "");
   const stateFile = config.oauthStateFile || "";
   const refreshTtlMs = (config.refreshTokenTtlSec || 30 * 24 * 3600) * 1000;
+  const maxDcrClients = config.maxDcrClients || 256;
+  const dcrRateLimitPerMin = config.dcrRateLimitPerMin || 20;
+  const authMaxFailuresPerMin = config.authMaxFailuresPerMin || 5;
 
   const clients = new Map();
   const authCodes = new Map();
   // Map<tokenSha256, { familyId, clientId, sub, resource, scopes, expiresAt, used, revoked }>
   const refreshTokens = new Map();
+  const dcrTimestamps = new Map();
+  const authFailureTimestamps = new Map();
+  const usedTotpSteps = new Set();
+
+  function pruneWindow(map, key, windowMs, nowMs) {
+    const arr = (map.get(key) || []).filter((ts) => nowMs - ts < windowMs);
+    if (arr.length === 0) map.delete(key);
+    else map.set(key, arr);
+    return arr;
+  }
+
+  function pruneExpiredAuthCodes(nowMs) {
+    for (const [k, rec] of authCodes.entries()) {
+      if (rec.expiresAt <= nowMs) authCodes.delete(k);
+    }
+  }
 
   function loadPersistedState() {
     if (!stateFile || !existsSync(stateFile)) return;
@@ -270,9 +316,17 @@ export function createGlowNativeAuth(config) {
     };
   }
 
-  function registerDynamicClient(body) {
+  function registerDynamicClient(body, { rateKey = "global" } = {}) {
     if (!body || typeof body !== "object") {
       throw Object.assign(new Error("INVALID_CLIENT_METADATA"), { httpStatus: 400 });
+    }
+    const nowMs = Date.now();
+    const recent = pruneWindow(dcrTimestamps, rateKey, 60_000, nowMs);
+    if (recent.length >= dcrRateLimitPerMin) {
+      throw Object.assign(new Error("DCR_RATE_LIMIT_EXCEEDED"), { httpStatus: 429 });
+    }
+    if (clients.size >= maxDcrClients) {
+      throw Object.assign(new Error("DCR_CLIENT_CAPACITY_EXCEEDED"), { httpStatus: 429 });
     }
     const redirectUris = Array.isArray(body.redirect_uris)
       ? body.redirect_uris.filter((u) => typeof u === "string" && u.trim())
@@ -301,8 +355,10 @@ export function createGlowNativeAuth(config) {
       token_endpoint_auth_method: "none",
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
-      created_at: Math.floor(Date.now() / 1000),
+      created_at: Math.floor(nowMs / 1000),
     };
+    recent.push(nowMs);
+    dcrTimestamps.set(rateKey, recent);
     clients.set(clientId, record);
     persistState();
     return record;
@@ -337,13 +393,41 @@ export function createGlowNativeAuth(config) {
     return { client, clientId, redirectUri, codeChallenge, state, resource, scope };
   }
 
-  function issueAuthorizationCode(params, { passcode, totpCode }) {
+  function issueAuthorizationCode(params, { passcode, totpCode, rateKey = "global" }) {
+    const nowMs = Date.now();
+    const recentFails = pruneWindow(authFailureTimestamps, rateKey, 60_000, nowMs);
+    if (recentFails.length >= authMaxFailuresPerMin) {
+      throw Object.assign(new Error("TOO_MANY_AUTH_ATTEMPTS"), { httpStatus: 429 });
+    }
     const req = validateAuthorizeRequest(params);
     if (!constantTimeEqual(passcode, config.operatorPasscode)) {
+      recentFails.push(nowMs);
+      authFailureTimestamps.set(rateKey, recentFails);
       throw Object.assign(new Error("INVALID_OPERATOR_CREDENTIALS"), { httpStatus: 401 });
     }
-    if (config.totpSecret && !verifyTotpCode(config.totpSecret, totpCode)) {
-      throw Object.assign(new Error("INVALID_TOTP_CODE"), { httpStatus: 401 });
+    if (config.totpSecret) {
+      const matchedStep = findMatchingTotpStep(config.totpSecret, totpCode, nowMs);
+      if (matchedStep === null) {
+        recentFails.push(nowMs);
+        authFailureTimestamps.set(rateKey, recentFails);
+        throw Object.assign(new Error("INVALID_TOTP_CODE"), { httpStatus: 401 });
+      }
+      if (usedTotpSteps.has(matchedStep)) {
+        recentFails.push(nowMs);
+        authFailureTimestamps.set(rateKey, recentFails);
+        throw Object.assign(new Error("TOTP_CODE_REPLAYED"), { httpStatus: 401 });
+      }
+      usedTotpSteps.add(matchedStep);
+      const minKeepStep = matchedStep - 4;
+      for (const s of usedTotpSteps) {
+        if (s < minKeepStep) usedTotpSteps.delete(s);
+      }
+    }
+    authFailureTimestamps.delete(rateKey);
+    pruneExpiredAuthCodes(nowMs);
+    if (authCodes.size >= 1024) {
+      const oldestKey = authCodes.keys().next().value;
+      if (oldestKey) authCodes.delete(oldestKey);
     }
     const requestedScopes = req.scope.split(/\s+/).filter(Boolean);
     const grantedScopes = [...new Set([...config.requiredScopes, ...requestedScopes.filter((s) => config.requiredScopes.includes(s))])];
@@ -356,7 +440,7 @@ export function createGlowNativeAuth(config) {
       resource: req.resource,
       scopes: grantedScopes,
       sub: "founder-operator",
-      expiresAt: Date.now() + 120_000,
+      expiresAt: nowMs + 120_000,
     });
     const redirect = new URL(req.redirectUri);
     redirect.searchParams.set("code", code);
@@ -410,7 +494,7 @@ export function createGlowNativeAuth(config) {
         revokeFamily(record.familyId);
         throw Object.assign(new Error("REFRESH_TOKEN_REUSE_DETECTED"), { httpStatus: 400 });
       }
-      if (clientId && record.clientId !== clientId) {
+      if (!clientId || record.clientId !== clientId) {
         throw Object.assign(new Error("CLIENT_ID_MISMATCH"), { httpStatus: 400 });
       }
       if (resource !== record.resource) {

@@ -60,19 +60,16 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(raw);
 }
 
-function sendSseMessage(res, payload, extraHeaders = {}) {
-  const body = `: ping\n\nevent: message\ndata: ${JSON.stringify(payload)}\n\n`;
-  const raw = Buffer.from(body, "utf8");
+function beginSseStream(res, extraHeaders = {}) {
   applySecurityHeaders(res);
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-  res.setHeader("Content-Length", String(raw.length));
   res.setHeader("Cache-Control", "no-cache, no-store");
   res.setHeader("X-Accel-Buffering", "no");
   for (const [k, v] of Object.entries(extraHeaders)) {
     res.setHeader(k, v);
   }
   res.writeHead(200);
-  res.end(raw);
+  res.write(": ping\n\n");
 }
 
 function clientPrefersSse(req) {
@@ -182,7 +179,9 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
       cwd: config.privateRuntimeDir,
     });
 
-  const sessions = new Set();
+  const sessions = new Map();
+  const revokedSessions = new Set();
+  const MAX_SESSIONS = 1024;
   const base = config.basePath;
   const wellKnownProtectedRoot = "/.well-known/oauth-protected-resource";
   const wellKnownProtectedScoped = `/.well-known/oauth-protected-resource${config.mcpPath}`;
@@ -263,7 +262,8 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
             sendJson(res, 400, { error: "invalid_client_metadata" });
             return;
           }
-          const registered = auth.registerDynamicClient(body);
+          const rateKey = String(req.socket?.remoteAddress || "global");
+          const registered = auth.registerDynamicClient(body, { rateKey });
           sendJson(res, 201, registered, { "Access-Control-Allow-Origin": "*" });
           return;
         }
@@ -285,13 +285,25 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
         if (method === "POST") {
           const raw = await readBodyLimited(req, 16_384);
           const ct = String(req.headers["content-type"] || "").toLowerCase();
-          const form = ct.includes("application/json")
-            ? JSON.parse(raw.toString("utf8"))
-            : Object.fromEntries(new URLSearchParams(raw.toString("utf8")).entries());
+          let form;
           try {
+            form = ct.includes("application/json")
+              ? JSON.parse(raw.toString("utf8"))
+              : Object.fromEntries(new URLSearchParams(raw.toString("utf8")).entries());
+          } catch {
+            sendJson(res, 400, { error: "invalid_request", status_code: 400 });
+            return;
+          }
+          if (!form || typeof form !== "object" || Array.isArray(form)) {
+            sendJson(res, 400, { error: "invalid_request", status_code: 400 });
+            return;
+          }
+          try {
+            const rateKey = String(req.socket?.remoteAddress || "global");
             const issued = auth.issueAuthorizationCode(form, {
               passcode: form.passcode,
               totpCode: form.totp_code,
+              rateKey,
             });
             res.writeHead(302, {
               Location: issued.redirectUrl,
@@ -405,7 +417,14 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
 
         if (method === "DELETE") {
           const sid = String(req.headers["mcp-session-id"] || "").trim();
-          if (sid) sessions.delete(sid);
+          if (sid) {
+            sessions.delete(sid);
+            if (revokedSessions.size >= MAX_SESSIONS) {
+              const firstRevoked = revokedSessions.values().next().value;
+              if (firstRevoked) revokedSessions.delete(firstRevoked);
+            }
+            revokedSessions.add(sid);
+          }
           res.writeHead(204, corsHeaders);
           res.end();
           return;
@@ -422,9 +441,19 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
           }
 
           let sessionId = String(req.headers["mcp-session-id"] || "").trim();
-          if (!sessionId && rpcMsg && rpcMsg.method === "initialize") {
+          if (sessionId) {
+            if (revokedSessions.has(sessionId) || !sessions.has(sessionId)) {
+              sendJson(res, 404, { error: "SESSION_NOT_FOUND", status_code: 404 }, corsHeaders);
+              return;
+            }
+            sessions.set(sessionId, Date.now());
+          } else if (rpcMsg && rpcMsg.method === "initialize") {
             sessionId = randomUUID();
-            sessions.add(sessionId);
+            if (sessions.size >= MAX_SESSIONS) {
+              const oldestSid = sessions.keys().next().value;
+              if (oldestSid) sessions.delete(oldestSid);
+            }
+            sessions.set(sessionId, Date.now());
           }
 
           const respHeaders = { ...corsHeaders };
@@ -434,17 +463,50 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
           // Principal verified; never leak raw token or secret into backend or logs
           void principal;
 
+          if (clientPrefersSse(req) && !(rpcMsg && typeof rpcMsg.method === "string" && rpcMsg.method.startsWith("notifications/") && !("id" in rpcMsg))) {
+            if (!bridge.isReady()) {
+              sendJson(res, 503, { error: "BACKEND_UNAVAILABLE", status_code: 503 }, respHeaders);
+              return;
+            }
+            beginSseStream(res, respHeaders);
+            const hbTimer = setInterval(() => {
+              if (!res.writableEnded) {
+                res.write(": ping\n\n");
+              }
+            }, config.sseHeartbeatMs);
+            res.on("close", () => clearInterval(hbTimer));
+            try {
+              const rpcResp = await bridge.sendJsonRpc(rpcMsg);
+              clearInterval(hbTimer);
+              if (!res.writableEnded) {
+                if (rpcResp !== null) {
+                  res.write(`event: message\ndata: ${JSON.stringify(rpcResp)}\n\n`);
+                }
+                res.end();
+              }
+            } catch (err) {
+              clearInterval(hbTimer);
+              if (!res.writableEnded) {
+                const errCode = err instanceof Error ? err.message : "BACKEND_ERROR";
+                const errRpc = {
+                  jsonrpc: "2.0",
+                  id: rpcMsg && typeof rpcMsg === "object" ? rpcMsg.id ?? null : null,
+                  error: { code: -32000, message: errCode },
+                };
+                res.write(`event: message\ndata: ${JSON.stringify(errRpc)}\n\n`);
+                res.end();
+              }
+            }
+            return;
+          }
+
           const rpcResp = await bridge.sendJsonRpc(rpcMsg);
           if (rpcResp === null) {
             res.writeHead(202, respHeaders);
             res.end();
             return;
           }
-          if (clientPrefersSse(req)) {
-            sendSseMessage(res, rpcResp, respHeaders);
-          } else {
-            sendJson(res, 200, rpcResp, respHeaders);
-          }
+          sendJson(res, 200, rpcResp, respHeaders);
           return;
         }
       }
@@ -452,8 +514,16 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
       sendJson(res, 404, { error: "not_found" });
     } catch (err) {
       const status = err && Number.isInteger(err.httpStatus) ? err.httpStatus : 500;
-      const code = err instanceof Error ? err.message : "INTERNAL_ERROR";
-      sendJson(res, status, { error: code, status_code: status });
+      const code = status >= 500 && !(err && Number.isInteger(err.httpStatus))
+        ? "INTERNAL_ERROR"
+        : err instanceof Error
+          ? err.message
+          : "INTERNAL_ERROR";
+      if (!res.headersSent) {
+        sendJson(res, status, { error: code, status_code: status });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
@@ -474,6 +544,14 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
 
 if (process.argv[1] && resolve(process.argv[1]) === __filename) {
   const instance = createHostServer();
+  if (
+    instance.config.profile === "PRODUCTION" &&
+    (!instance.config.verifiedManifestSha256 || !instance.config.verifiedSourceCommit) &&
+    process.env.GLOW_ALLOW_UNVERIFIED_DIRECT_START !== "1"
+  ) {
+    process.stderr.write("HOST_ASSEMBLY_REQUIRED_IN_PRODUCTION\n");
+    process.exit(2);
+  }
   instance.server.listen(instance.config.port, instance.config.host, () => {
     process.stdout.write(
       JSON.stringify({

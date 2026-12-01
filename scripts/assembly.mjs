@@ -101,7 +101,13 @@ export function verifyAssembly({
   const rawManifest = readFileSync(manifestPath);
   const manifestSha = sha256Bytes(rawManifest);
 
+  const isProd = String(env.GLOW_GATEWAY_PROFILE || "").trim().toUpperCase() === "PRODUCTION";
   const expectedManifestSha = (env.GLOW_GODFATHER_ASSEMBLY_MANIFEST_SHA256 || "").trim().toLowerCase();
+  if (isProd) {
+    if (!expectedManifestSha || expectedManifestSha === "0".repeat(64)) {
+      fail("ASSEMBLY_PRODUCTION_MANIFEST_PIN_REQUIRED");
+    }
+  }
   if (expectedManifestSha && expectedManifestSha !== "0".repeat(64)) {
     if (!SHA256_RE.test(expectedManifestSha) || !safeEqualHex(manifestSha, expectedManifestSha)) {
       fail("ASSEMBLY_MANIFEST_SHA256_MISMATCH");
@@ -125,7 +131,15 @@ export function verifyAssembly({
   if (!COMMIT_RE.test(String(manifest.source_commit || ""))) {
     fail("ASSEMBLY_SOURCE_COMMIT_INVALID");
   }
+  if (isProd && String(manifest.source_commit) === "0".repeat(40)) {
+    fail("ASSEMBLY_PLACEHOLDER_SOURCE_COMMIT_FORBIDDEN");
+  }
   const expectedCommit = (env.GLOW_GODFATHER_APPROVED_SOURCE_SHA || "").trim().toLowerCase();
+  if (isProd) {
+    if (!expectedCommit || expectedCommit === "0".repeat(40)) {
+      fail("ASSEMBLY_PRODUCTION_SOURCE_SHA_PIN_REQUIRED");
+    }
+  }
   if (expectedCommit && expectedCommit !== "0".repeat(40)) {
     if (!COMMIT_RE.test(expectedCommit) || !safeEqualHex(manifest.source_commit, expectedCommit)) {
       fail("ASSEMBLY_APPROVED_SOURCE_SHA_MISMATCH");
