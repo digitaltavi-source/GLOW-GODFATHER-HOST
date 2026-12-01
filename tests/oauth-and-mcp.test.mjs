@@ -324,3 +324,177 @@ test("FAILURE / DEGRADED MODE: missing private-runtime returns 503 BACKEND_UNAVA
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("K01 + K06: Persistent OAuth DCR survives restart, rotating refresh_token revokes family on reuse, RFC 7009 revoke, and SSE POST /mcp", async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), "glow-host-k01-"));
+  const statePath = join(tmpRoot, "state", "oauth-state.json");
+  const stubBridge = {
+    isReady: () => true,
+    close: () => {},
+    async sendJsonRpc(msg) {
+      return { jsonrpc: "2.0", id: msg.id, result: { pong: true, method: msg.method } };
+    },
+  };
+
+  // Pick free port
+  const probe = createHostServer({
+    env: makeBaseEnv({ GLOW_PUBLIC_ORIGIN: "http://127.0.0.1:1" }),
+    packageRoot: tmpRoot,
+    bridgeOverride: stubBridge,
+  });
+  await new Promise((r) => probe.server.listen(0, "127.0.0.1", r));
+  const port = probe.server.address().port;
+  await probe.closeAll();
+
+  const origin = `http://127.0.0.1:${port}`;
+  const env = makeBaseEnv({
+    GLOW_PUBLIC_ORIGIN: origin,
+    PORT: String(port),
+    GLOW_OAUTH_STATE_FILE: statePath,
+  });
+
+  // Boot #1: Register client + issue code + get access_token & refresh_token
+  const inst1 = createHostServer({ env, packageRoot: tmpRoot, bridgeOverride: stubBridge });
+  await new Promise((r) => inst1.server.listen(port, "127.0.0.1", r));
+  let clientId;
+  let rt1;
+  let at1;
+  try {
+    const asm = await (await fetch(`${origin}/.well-known/oauth-authorization-server`)).json();
+    assert.ok(asm.grant_types_supported.includes("refresh_token"));
+    assert.equal(asm.revocation_endpoint, `${origin}/oauth/revoke`);
+
+    const reg = await (
+      await fetch(`${origin}/oauth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Persistent Mobile Client",
+          redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        }),
+      })
+    ).json();
+    clientId = reg.client_id;
+
+    const verifier = "persistent-pkce-verifier-0123456789abcdef0123456789";
+    const challenge = computeS256Challenge(verifier);
+    const authResp = await fetch(`${origin}/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: clientId,
+        redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+        response_type: "code",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        resource: `${origin}/mcp`,
+        scope: "cap.route cap.verify",
+        passcode: TEST_PASSCODE,
+        totp_code: generateTotpCode(TEST_TOTP),
+      }),
+      redirect: "manual",
+    });
+    assert.equal(authResp.status, 302);
+    const code = new URL(authResp.headers.get("location")).searchParams.get("code");
+    const tokDoc = await (
+      await fetch(`${origin}/oauth/token`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Connection: "close",
+        },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          client_id: clientId,
+          redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+          code_verifier: verifier,
+          resource: `${origin}/mcp`,
+        }),
+      })
+    ).json();
+    assert.ok(tokDoc.refresh_token && tokDoc.refresh_token.startsWith("glow_rt_"));
+    rt1 = tokDoc.refresh_token;
+    at1 = tokDoc.access_token;
+  } finally {
+    await inst1.closeAll();
+  }
+
+  // Boot #2 (simulating Hostinger process restart on fresh listener with identical GLOW_PUBLIC_ORIGIN & persisted state)
+  const inst2 = createHostServer({ env, packageRoot: tmpRoot, bridgeOverride: stubBridge });
+  await new Promise((r) => inst2.server.listen(0, "127.0.0.1", r));
+  const port2 = inst2.server.address().port;
+  const base2 = `http://127.0.0.1:${port2}`;
+  try {
+    // Rotate refresh token rt1 -> rt2
+    const refResp = await fetch(`${base2}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: rt1,
+        client_id: clientId,
+        resource: `${origin}/mcp`,
+      }),
+    });
+    assert.equal(refResp.status, 200);
+    const refDoc = await refResp.json();
+    assert.ok(refDoc.refresh_token && refDoc.refresh_token !== rt1);
+    const rt2 = refDoc.refresh_token;
+
+    // K06: Streamable HTTP SSE negotiation on POST /mcp
+    const sseResp = await fetch(`${base2}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        Authorization: `Bearer ${refDoc.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping" }),
+    });
+    assert.equal(sseResp.status, 200);
+    assert.match(sseResp.headers.get("content-type") || "", /text\/event-stream/);
+    assert.equal(sseResp.headers.get("x-accel-buffering"), "no");
+    const sseText = await sseResp.text();
+    assert.match(sseText, /^: ping/m);
+    assert.match(sseText, /^event: message/m);
+    assert.match(sseText, /"pong":true/);
+
+    // ADVERSARIAL: Replaying rotated rt1 triggers family revocation -> rt2 becomes invalid too!
+    const reuseResp = await fetch(`${base2}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: rt1,
+        client_id: clientId,
+        resource: `${origin}/mcp`,
+      }),
+    });
+    assert.equal(reuseResp.status, 400);
+
+    const rt2AfterReuse = await fetch(`${base2}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: rt2,
+        client_id: clientId,
+        resource: `${origin}/mcp`,
+      }),
+    });
+    assert.equal(rt2AfterReuse.status, 400);
+
+    // RFC 7009 revoke endpoint responds 200 cleanly
+    const revResp = await fetch(`${base2}/oauth/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: rt2 }),
+    });
+    assert.equal(revResp.status, 200);
+    void at1;
+  } finally {
+    await inst2.closeAll();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

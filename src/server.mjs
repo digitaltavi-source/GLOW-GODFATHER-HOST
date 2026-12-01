@@ -60,6 +60,28 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(raw);
 }
 
+function sendSseMessage(res, payload, extraHeaders = {}) {
+  const body = `: ping\n\nevent: message\ndata: ${JSON.stringify(payload)}\n\n`;
+  const raw = Buffer.from(body, "utf8");
+  applySecurityHeaders(res);
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Content-Length", String(raw.length));
+  res.setHeader("Cache-Control", "no-cache, no-store");
+  res.setHeader("X-Accel-Buffering", "no");
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    res.setHeader(k, v);
+  }
+  res.writeHead(200);
+  res.end(raw);
+}
+
+function clientPrefersSse(req) {
+  const streamHdr = String(req.headers["x-glow-stream"] || "").trim().toLowerCase();
+  if (streamHdr === "sse") return true;
+  const accept = String(req.headers.accept || "").toLowerCase();
+  return accept.includes("text/event-stream") && !accept.includes("application/json");
+}
+
 function sendHtml(res, status, htmlText) {
   const raw = Buffer.from(htmlText, "utf8");
   applySecurityHeaders(res, { isHtml: true });
@@ -189,6 +211,7 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
           profile: config.profile,
           topology: config.topologyMode,
           auth_profile: config.authProfile,
+          runtime_engine: config.runtimeEngine,
           backend_ready: bridge.isReady(),
           owns_factory_flow: false,
         });
@@ -310,8 +333,37 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
             sendJson(res, 400, { error: "invalid_request" });
             return;
           }
-          const tokenResp = auth.exchangeAuthorizationCode(body);
+          const tokenResp = auth.exchangeToken(body);
           sendJson(res, 200, tokenResp, { "Access-Control-Allow-Origin": "*" });
+          return;
+        }
+      }
+
+      // 7b. OAuth 2.0 Token Revocation Endpoint (RFC 7009)
+      if (pathname === `${base}/oauth/revoke`) {
+        if (method === "OPTIONS") {
+          res.writeHead(204, {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+          });
+          res.end();
+          return;
+        }
+        if (method === "POST") {
+          const raw = await readBodyLimited(req, 8_192);
+          const ct = String(req.headers["content-type"] || "").toLowerCase();
+          let body;
+          try {
+            body = ct.includes("application/json")
+              ? JSON.parse(raw.toString("utf8"))
+              : Object.fromEntries(new URLSearchParams(raw.toString("utf8")).entries());
+          } catch {
+            sendJson(res, 400, { error: "invalid_request" });
+            return;
+          }
+          const revRes = auth.revokeToken(body);
+          sendJson(res, 200, revRes, { "Access-Control-Allow-Origin": "*" });
           return;
         }
       }
@@ -321,7 +373,7 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
         const corsHeaders = {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "POST, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-Glow-Stream",
           "Access-Control-Expose-Headers": "Mcp-Session-Id",
         };
         if (method === "OPTIONS") {
@@ -388,7 +440,11 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
             res.end();
             return;
           }
-          sendJson(res, 200, rpcResp, respHeaders);
+          if (clientPrefersSse(req)) {
+            sendSseMessage(res, rpcResp, respHeaders);
+          } else {
+            sendJson(res, 200, rpcResp, respHeaders);
+          }
           return;
         }
       }
@@ -408,7 +464,10 @@ export function createHostServer({ env = process.env, packageRoot = PACKAGE_ROOT
     bridge,
     closeAll() {
       bridge.close();
-      return new Promise((resolveClose) => server.close(() => resolveClose()));
+      return new Promise((resolveClose) => {
+        server.close(() => resolveClose());
+        server.closeAllConnections?.();
+      });
     },
   };
 }

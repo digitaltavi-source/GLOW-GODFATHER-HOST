@@ -1,10 +1,13 @@
 /**
  * Self-Hosted GLOW Native Auth (OAuth 2.0 + PKCE S256 + RFC 7591 DCR + RFC 8414 + RFC 9728
- * + RFC 8707 Strict Resource Audience + Optional RFC 6238 TOTP 2FA).
+ * + RFC 8707 Strict Resource Audience + Rotating Refresh Tokens + RFC 7009 Revocation
+ * + Atomic 0o600 Persistence + Optional RFC 6238 TOTP 2FA).
  *
- * Zero external dependencies (node:crypto only). Eliminates Supabase/Auth0 external dependency ceilings.
+ * Zero external dependencies (node:crypto + node:fs only).
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -16,6 +19,10 @@ function b64urlEncode(input) {
 function b64urlDecode(str) {
   const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
   return Buffer.from(padded, "base64");
+}
+
+function sha256Hex(raw) {
+  return createHash("sha256").update(String(raw || ""), "utf8").digest("hex");
 }
 
 export function constantTimeEqual(a, b) {
@@ -114,10 +121,127 @@ export function computeS256Challenge(verifier) {
   return b64urlEncode(createHash("sha256").update(String(verifier || ""), "utf8").digest());
 }
 
+function atomicWritePrivateJson(filePath, obj) {
+  const dir = dirname(filePath);
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  if (existsSync(filePath) && lstatSync(filePath).isSymbolicLink()) {
+    throw new Error("OAUTH_STATE_SYMLINK_FORBIDDEN");
+  }
+  const tmpPath = `${filePath}.partial.${process.pid}.${randomBytes(4).toString("hex")}`;
+  const raw = JSON.stringify(obj, null, 2) + "\n";
+  writeFileSync(tmpPath, raw, { encoding: "utf8", mode: 0o600 });
+  try {
+    chmodSync(tmpPath, 0o600);
+  } catch {
+    // Non-POSIX filesystems
+  }
+  renameSync(tmpPath, filePath);
+}
+
 export function createGlowNativeAuth(config) {
   const issuer = `${config.publicOrigin}${config.basePath}`.replace(/\/+$/, "");
+  const stateFile = config.oauthStateFile || "";
+  const refreshTtlMs = (config.refreshTokenTtlSec || 30 * 24 * 3600) * 1000;
+
   const clients = new Map();
   const authCodes = new Map();
+  // Map<tokenSha256, { familyId, clientId, sub, resource, scopes, expiresAt, used, revoked }>
+  const refreshTokens = new Map();
+
+  function loadPersistedState() {
+    if (!stateFile || !existsSync(stateFile)) return;
+    if (lstatSync(stateFile).isSymbolicLink()) {
+      throw new Error("OAUTH_STATE_SYMLINK_FORBIDDEN");
+    }
+    const parsed = JSON.parse(readFileSync(stateFile, "utf8"));
+    if (parsed && typeof parsed === "object") {
+      if (parsed.clients && typeof parsed.clients === "object") {
+        for (const [cid, rec] of Object.entries(parsed.clients)) {
+          if (rec && typeof rec === "object" && rec.client_id === cid) {
+            clients.set(cid, rec);
+          }
+        }
+      }
+      if (parsed.refresh_tokens && typeof parsed.refresh_tokens === "object") {
+        const now = Date.now();
+        for (const [thash, rec] of Object.entries(parsed.refresh_tokens)) {
+          if (rec && typeof rec === "object" && Number(rec.expiresAt || 0) > now) {
+            refreshTokens.set(thash, rec);
+          }
+        }
+      }
+    }
+  }
+
+  function persistState() {
+    if (!stateFile) return;
+    const now = Date.now();
+    const activeRefresh = {};
+    for (const [thash, rec] of refreshTokens.entries()) {
+      if (rec.expiresAt > now && !rec.revoked) {
+        activeRefresh[thash] = rec;
+      }
+    }
+    atomicWritePrivateJson(stateFile, {
+      schema_id: "GLOW_NATIVE_OAUTH_STATE_V1",
+      issuer,
+      updated_at_utc: new Date().toISOString(),
+      clients: Object.fromEntries(clients.entries()),
+      refresh_tokens: activeRefresh,
+    });
+  }
+
+  loadPersistedState();
+
+  function revokeFamily(familyId) {
+    let changed = false;
+    for (const rec of refreshTokens.values()) {
+      if (rec.familyId === familyId && !rec.revoked) {
+        rec.revoked = true;
+        changed = true;
+      }
+    }
+    if (changed) persistState();
+  }
+
+  function mintTokenPair({ sub, clientId, resource, scopes, familyId = `fam_${randomBytes(12).toString("hex")}` }) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expiresIn = 3600;
+    const accessToken = signHs256Jwt(
+      {
+        iss: issuer,
+        sub,
+        aud: resource,
+        client_id: clientId,
+        scope: scopes.join(" "),
+        iat: nowSec,
+        exp: nowSec + expiresIn,
+        jti: randomBytes(12).toString("hex"),
+      },
+      config.oauthSecret
+    );
+    const refreshToken = `glow_rt_${randomBytes(32).toString("hex")}`;
+    refreshTokens.set(sha256Hex(refreshToken), {
+      familyId,
+      clientId,
+      sub,
+      resource,
+      scopes,
+      expiresAt: Date.now() + refreshTtlMs,
+      used: false,
+      revoked: false,
+    });
+    persistState();
+    return {
+      access_token: accessToken,
+      token_type: "Bearer",
+      expires_in: expiresIn,
+      refresh_token: refreshToken,
+      scope: scopes.join(" "),
+    };
+  }
 
   function getProtectedResourceMetadata() {
     const meta = {
@@ -137,8 +261,9 @@ export function createGlowNativeAuth(config) {
       authorization_endpoint: `${issuer}/oauth/authorize`,
       token_endpoint: `${issuer}/oauth/token`,
       registration_endpoint: `${issuer}/oauth/register`,
+      revocation_endpoint: `${issuer}/oauth/revoke`,
       response_types_supported: ["code"],
-      grant_types_supported: ["authorization_code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
       scopes_supported: config.requiredScopes,
@@ -174,11 +299,12 @@ export function createGlowNativeAuth(config) {
       client_name: clientName,
       redirect_uris: redirectUris,
       token_endpoint_auth_method: "none",
-      grant_types: ["authorization_code"],
+      grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       created_at: Math.floor(Date.now() / 1000),
     };
     clients.set(clientId, record);
+    persistState();
     return record;
   }
 
@@ -238,55 +364,80 @@ export function createGlowNativeAuth(config) {
     return { code, redirectUrl: redirect.toString() };
   }
 
-  function exchangeAuthorizationCode(body) {
+  function exchangeToken(body) {
     const grantType = String(body.grant_type || "").trim();
-    if (grantType !== "authorization_code") {
-      throw Object.assign(new Error("UNSUPPORTED_GRANT_TYPE"), { httpStatus: 400 });
-    }
-    const code = String(body.code || "").trim();
-    const clientId = String(body.client_id || "").trim();
-    const redirectUri = String(body.redirect_uri || "").trim();
-    const codeVerifier = String(body.code_verifier || "").trim();
-    const resource = String(body.resource || config.mcpResourceUrl).trim();
+    if (grantType === "authorization_code") {
+      const code = String(body.code || "").trim();
+      const clientId = String(body.client_id || "").trim();
+      const redirectUri = String(body.redirect_uri || "").trim();
+      const codeVerifier = String(body.code_verifier || "").trim();
+      const resource = String(body.resource || config.mcpResourceUrl).trim();
 
-    const record = authCodes.get(code);
-    // Single-use code consumption (always delete on attempt)
-    authCodes.delete(code);
-    if (!record || record.expiresAt <= Date.now()) {
-      throw Object.assign(new Error("INVALID_OR_EXPIRED_CODE"), { httpStatus: 400 });
-    }
-    if (record.clientId !== clientId || record.redirectUri !== redirectUri) {
-      throw Object.assign(new Error("CLIENT_OR_REDIRECT_MISMATCH"), { httpStatus: 400 });
-    }
-    if (resource !== record.resource) {
-      throw Object.assign(new Error("RESOURCE_AUDIENCE_MISMATCH"), { httpStatus: 400 });
-    }
-    const computedChallenge = computeS256Challenge(codeVerifier);
-    if (!constantTimeEqual(computedChallenge, record.codeChallenge)) {
-      throw Object.assign(new Error("PKCE_VERIFIER_MISMATCH"), { httpStatus: 400 });
-    }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    const expiresIn = 3600;
-    const accessToken = signHs256Jwt(
-      {
-        iss: issuer,
+      const record = authCodes.get(code);
+      authCodes.delete(code);
+      if (!record || record.expiresAt <= Date.now()) {
+        throw Object.assign(new Error("INVALID_OR_EXPIRED_CODE"), { httpStatus: 400 });
+      }
+      if (record.clientId !== clientId || record.redirectUri !== redirectUri) {
+        throw Object.assign(new Error("CLIENT_OR_REDIRECT_MISMATCH"), { httpStatus: 400 });
+      }
+      if (resource !== record.resource) {
+        throw Object.assign(new Error("RESOURCE_AUDIENCE_MISMATCH"), { httpStatus: 400 });
+      }
+      const computedChallenge = computeS256Challenge(codeVerifier);
+      if (!constantTimeEqual(computedChallenge, record.codeChallenge)) {
+        throw Object.assign(new Error("PKCE_VERIFIER_MISMATCH"), { httpStatus: 400 });
+      }
+      return mintTokenPair({
         sub: record.sub,
-        aud: record.resource,
-        client_id: record.clientId,
-        scope: record.scopes.join(" "),
-        iat: nowSec,
-        exp: nowSec + expiresIn,
-        jti: randomBytes(12).toString("hex"),
-      },
-      config.oauthSecret
-    );
-    return {
-      access_token: accessToken,
-      token_type: "Bearer",
-      expires_in: expiresIn,
-      scope: record.scopes.join(" "),
-    };
+        clientId: record.clientId,
+        resource: record.resource,
+        scopes: record.scopes,
+      });
+    }
+
+    if (grantType === "refresh_token") {
+      const rawRt = String(body.refresh_token || "").trim();
+      const clientId = String(body.client_id || "").trim();
+      const resource = String(body.resource || config.mcpResourceUrl).trim();
+      const tokenHash = sha256Hex(rawRt);
+      const record = refreshTokens.get(tokenHash);
+      if (!record || record.revoked || record.expiresAt <= Date.now()) {
+        throw Object.assign(new Error("INVALID_OR_EXPIRED_REFRESH_TOKEN"), { httpStatus: 400 });
+      }
+      // Single-use rotation reuse detection -> revoke entire family!
+      if (record.used) {
+        revokeFamily(record.familyId);
+        throw Object.assign(new Error("REFRESH_TOKEN_REUSE_DETECTED"), { httpStatus: 400 });
+      }
+      if (clientId && record.clientId !== clientId) {
+        throw Object.assign(new Error("CLIENT_ID_MISMATCH"), { httpStatus: 400 });
+      }
+      if (resource !== record.resource) {
+        throw Object.assign(new Error("RESOURCE_AUDIENCE_MISMATCH"), { httpStatus: 400 });
+      }
+      record.used = true;
+      return mintTokenPair({
+        sub: record.sub,
+        clientId: record.clientId,
+        resource: record.resource,
+        scopes: record.scopes,
+        familyId: record.familyId,
+      });
+    }
+
+    throw Object.assign(new Error("UNSUPPORTED_GRANT_TYPE"), { httpStatus: 400 });
+  }
+
+  function revokeToken(body) {
+    const rawTok = String(body?.token || "").trim();
+    if (!rawTok) return { revoked: false };
+    const rec = refreshTokens.get(sha256Hex(rawTok));
+    if (rec) {
+      revokeFamily(rec.familyId);
+      return { revoked: true };
+    }
+    return { revoked: false };
   }
 
   function authenticateAuthorizationHeader(authHeader) {
@@ -336,7 +487,9 @@ export function createGlowNativeAuth(config) {
     registerDynamicClient,
     validateAuthorizeRequest,
     issueAuthorizationCode,
-    exchangeAuthorizationCode,
+    exchangeAuthorizationCode: exchangeToken,
+    exchangeToken,
+    revokeToken,
     authenticateAuthorizationHeader,
   };
 }

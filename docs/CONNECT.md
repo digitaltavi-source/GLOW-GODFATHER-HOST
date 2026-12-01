@@ -10,9 +10,10 @@ Khi triển khai `GLOW-GODFATHER-HOST` lên tên miền HTTPS của bạn (ví d
   - `https://<domain>/.well-known/oauth-protected-resource/mcp`
 - **Trạm cấp vé tự chủ (`GLOW Native Auth` — OAuth 2.0 + PKCE `S256`):**
   - Metadata (RFC 8414): `https://<domain>/.well-known/oauth-authorization-server`
-  - Đăng ký client tự động (RFC 7591 DCR): `https://<domain>/oauth/register`
+  - Đăng ký client tự động (RFC 7591 DCR, lưu bền vững `0o600` qua restart): `https://<domain>/oauth/register`
   - Ủy quyền & đăng nhập Founder (hỗ trợ 2FA TOTP): `https://<domain>/oauth/authorize`
-  - Cấp phát JWT (`HS256`, ghim `RFC 8707 aud`): `https://<domain>/oauth/token`
+  - Cấp phát JWT (`HS256`, ghim `RFC 8707 aud`) & xoay vòng `refresh_token`: `https://<domain>/oauth/token`
+  - Thu hồi token (RFC 7009): `https://<domain>/oauth/revoke`
 - **Kiểm tra sức khỏe (không lộ bí mật):** `https://<domain>/healthz`
 
 ---
@@ -23,8 +24,10 @@ Khi triển khai `GLOW-GODFATHER-HOST` lên tên miền HTTPS của bạn (ví d
    ```bash
    python3 -B 05_PACKS/build_all_targets.py --out dist --targets target-4-mcp
    ```
-   Gói sẵn sàng triển khai nằm tại: `dist/target-4-mcp/private-runtime/`.
-2. **Đưa thư mục `private-runtime/` lên máy chủ Hosting** (đặt tại gốc thư mục triển khai của `GLOW-GODFATHER-HOST`; **tuyệt đối không** `git add` vào repo public).
+   Chọn đúng 1 trong 2 gói xuất sẵn:
+   - **Hostinger Shared Node (không cần Python trên server):** `dist/target-4-mcp/private-runtime-node/` *(100% thuần Node.js ESM)*
+   - **VPS / Docker / Cloud Run (đầy đủ 11 công cụ Python stdlib):** `dist/target-4-mcp/private-runtime/`
+2. **Đưa thư mục đã chọn lên máy chủ Hosting dưới tên `private-runtime/`** (đặt tại gốc thư mục triển khai của `GLOW-GODFATHER-HOST`; **tuyệt đối không** `git add` vào repo public). Server tự nhận diện `run_remote_brain_node.mjs` hoặc `run_remote_brain_stdio.py`.
 3. **Lấy 2 mã băm định danh phiên bản:**
    ```bash
    sha256sum private-runtime/assembly-manifest.json
@@ -35,6 +38,7 @@ Khi triển khai `GLOW-GODFATHER-HOST` lên tên miền HTTPS của bạn (ví d
    - `GLOW_PUBLIC_ORIGIN=https://<domain>`
    - `GLOW_ALLOWED_HOSTS=<domain>`
    - `GLOW_AUTH_MODE=oauth`
+   - `GLOW_OAUTH_STATE_FILE=state/oauth-state.json` *(giữ nguyên đăng ký client & refresh token sau restart)*
    - `GLOW_NATIVE_OAUTH_SECRET=<chuỗi-ngẫu-nhiên->=32-ký-tự>`
    - `GLOW_NATIVE_OPERATOR_PASSCODE=<mật-mã-Founder->=16-ký-tự>`
    - *(Khuyên dùng)* `GLOW_NATIVE_OPERATOR_TOTP_SECRET=<khóa-Base32-Google-Authenticator>`

@@ -1,17 +1,19 @@
 /**
- * Single-Listener Internal Stdio Bridge from Public Node Host -> Private Python Brain.
+ * Single-Listener Internal Stdio Bridge from Public Node Host -> Private Brain Runtime.
  *
  * Enforces:
  * - Zero second public HTTP port (Hostinger single-listener constraint).
- * - Runs private-runtime/run_remote_brain_stdio.py with GLOW_MCP_REMOTE_PROFILE=brain_only.
+ * - Supports BOTH Pure-Node (.mjs/.js — zero Python needed on Hostinger Shared Node!)
+ *   AND Python stdlib (.py — run_remote_brain_stdio.py) under GLOW_MCP_REMOTE_PROFILE=brain_only.
  * - Fail-closed 503 BACKEND_UNAVAILABLE on missing runtime, crash, or timeout (never simulates backend).
  */
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-export function createPythonBrainBridge({
+export function createBrainBridge({
   pythonBin = "python3",
+  nodeBin = process.execPath,
   entryPath,
   cwd,
   requestTimeoutMs = 15_000,
@@ -21,6 +23,8 @@ export function createPythonBrainBridge({
   const pending = new Map();
   let nextInternalId = 1;
   let closed = false;
+
+  const isNodeEntry = Boolean(entryPath && /\.(?:m|c)?js$/i.test(entryPath));
 
   function rejectAllPending(code) {
     for (const [, waiter] of pending) {
@@ -41,7 +45,10 @@ export function createPythonBrainBridge({
       throw Object.assign(new Error("BACKEND_UNAVAILABLE"), { httpStatus: 503 });
     }
 
-    child = spawn(pythonBin, ["-O", "-B", entryPath], {
+    const cmd = isNodeEntry ? nodeBin : pythonBin;
+    const args = isNodeEntry ? [entryPath] : ["-O", "-B", entryPath];
+
+    child = spawn(cmd, args, {
       cwd,
       env: {
         ...process.env,
@@ -62,7 +69,6 @@ export function createPythonBrainBridge({
       } catch {
         return;
       }
-      // Ignore server-initiated notifications over stdio
       if (doc && typeof doc === "object" && !("id" in doc) && typeof doc.method === "string") {
         return;
       }
@@ -94,7 +100,6 @@ export function createPythonBrainBridge({
         error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" },
       };
     }
-    // Notifications have no id -> forward fire-and-forget and return null (HTTP 202)
     if (typeof msg.method === "string" && msg.method.startsWith("notifications/") && !("id" in msg)) {
       child.stdin.write(JSON.stringify(msg) + "\n");
       return null;
@@ -143,5 +148,7 @@ export function createPythonBrainBridge({
     return Boolean(entryPath && existsSync(entryPath));
   }
 
-  return { sendJsonRpc, close, isReady };
+  return { sendJsonRpc, close, isReady, runtimeEngine: isNodeEntry ? "node" : "python" };
 }
+
+export const createPythonBrainBridge = createBrainBridge;

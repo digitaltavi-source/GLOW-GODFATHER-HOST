@@ -5,7 +5,10 @@
  * - GWF-AUD-207-06: STANDALONE_DOMAIN with GLOW_PUBLIC_ORIGIN never falls back to 127.0.0.1.
  * - GLOW-WEB-HOST Gateway Profile Guard: DEMO/PRODUCTION require HTTPS public origin,
  *   OAuth-only mode, and action scopes (forbidding bare openid/email/profile).
+ * - K01: Optional 0o600 persistent OAuth state file for DCR clients & rotating refresh tokens.
+ * - K02: Dual-runtime auto-detection supporting both Pure-Node (.mjs/.js) and Python (.py) private-runtime.
  */
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
 const BARE_IDENTITY_SCOPES = new Set(["openid", "email", "profile"]);
@@ -95,6 +98,14 @@ export function loadHostConfig(env = process.env, { packageRoot = process.cwd() 
     throw new Error("CONFIG_STATIC_BEARER_TOKEN_MIN_32_CHARS");
   }
 
+  const oauthStateFileRaw = (env.GLOW_OAUTH_STATE_FILE || "").trim();
+  const oauthStateFile = oauthStateFileRaw ? resolve(packageRoot, oauthStateFileRaw) : "";
+
+  const refreshTokenTtlSec = Number.parseInt(String(env.GLOW_REFRESH_TOKEN_TTL_SEC || String(30 * 24 * 3600)), 10);
+  if (!Number.isInteger(refreshTokenTtlSec) || refreshTokenTtlSec < 300 || refreshTokenTtlSec > 365 * 24 * 3600) {
+    throw new Error("CONFIG_REFRESH_TTL_INVALID");
+  }
+
   const rawAllowedHosts = (env.GLOW_ALLOWED_HOSTS || "").trim();
   const allowedHosts = rawAllowedHosts
     ? rawAllowedHosts.split(",").map((h) => h.trim().toLowerCase()).filter(Boolean)
@@ -106,7 +117,13 @@ export function loadHostConfig(env = process.env, { packageRoot = process.cwd() 
   }
 
   const privateRuntimeDir = resolve(packageRoot, "private-runtime");
-  const privateRuntimeEntry = (env.GLOW_PRIVATE_RUNTIME_ENTRY || "").trim() || resolve(privateRuntimeDir, "run_remote_brain_stdio.py");
+  let privateRuntimeEntry = (env.GLOW_PRIVATE_RUNTIME_ENTRY || "").trim();
+  if (!privateRuntimeEntry) {
+    const nodeCand = resolve(privateRuntimeDir, "run_remote_brain_node.mjs");
+    const pyCand = resolve(privateRuntimeDir, "run_remote_brain_stdio.py");
+    privateRuntimeEntry = existsSync(nodeCand) ? nodeCand : pyCand;
+  }
+  const runtimeEngine = /\.(?:m|c)?js$/i.test(privateRuntimeEntry) ? "node" : "python";
   const pythonBin = (env.GLOW_PYTHON_BIN || "python3").trim() || "python3";
 
   return {
@@ -125,10 +142,13 @@ export function loadHostConfig(env = process.env, { packageRoot = process.cwd() 
     operatorPasscode,
     totpSecret,
     staticBearerToken,
+    oauthStateFile,
+    refreshTokenTtlSec,
     allowedHosts: [...new Set(allowedHosts)],
     maxBodyBytes,
     privateRuntimeDir,
     privateRuntimeEntry,
+    runtimeEngine,
     pythonBin,
     verifiedManifestSha256: (env.GLOW_ASSEMBLY_VERIFIED_MANIFEST_SHA256 || "").trim(),
     verifiedSourceCommit: (env.GLOW_ASSEMBLY_VERIFIED_SOURCE_COMMIT || "").trim(),

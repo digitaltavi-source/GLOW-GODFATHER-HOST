@@ -134,7 +134,7 @@ export function verifyAssembly({
   if (manifest.remote_profile !== "brain_only") {
     fail("ASSEMBLY_REMOTE_PROFILE_MUST_BE_BRAIN_ONLY");
   }
-  if (!validRelativePath(manifest.entry) || !/\.py$/i.test(manifest.entry)) {
+  if (!validRelativePath(manifest.entry) || !/\.(?:py|mjs|js)$/i.test(manifest.entry)) {
     fail("ASSEMBLY_ENTRY_INVALID");
   }
   if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
